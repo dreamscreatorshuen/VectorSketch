@@ -2144,12 +2144,18 @@
   }
 
   const layerCacheMap = new WeakMap();
+  // 高解析度顯示快取：每個圖層各自保存，避免每次縮放／繪畫都重畫所有筆畫。
+  const vectorLayerCacheMap = new Map();
+  const VECTOR_CACHE_PIXEL_BUDGET = 20000000; // 約 80MB，避免多圖層快取耗盡手機記憶體
+  let vectorCachePixels = 0;
   let _closeFillMaskCache = null;
 
   function invalidateLayerCache(layer) {
     if (!layer) return;
     const entry = layerCacheMap.get(layer);
     if (entry) entry.dirty = true;
+    const vectorEntry = vectorLayerCacheMap.get(layer);
+    if (vectorEntry) vectorEntry.dirty = true;
     _closeFillMaskCache = null;
   }
 
@@ -2343,8 +2349,90 @@
     renderVectorDisplay();
   }
 
-  // 依目前檢視倍率，以較高的 backing resolution 重畫向量圖層。
-  // mainCanvas 仍保留原始解析度，供取色、填色及其他像素運算使用。
+  // 將螢幕可視範圍反算成畫布座標。旋轉時使用四角包圍盒，
+  // 會略為多畫一點，但不會因旋轉而漏掉畫布內容。
+  function getCanvasViewportBounds() {
+    const w = window.innerWidth, h = window.innerHeight;
+    const angle = state.view.angle || 0;
+    const scale = Math.max(0.0001, state.view.scale || 1);
+    const mirrorOffset = state.view.mirrorH ? CANVAS_W * scale : 0;
+    const ox = state.view.x + mirrorOffset * Math.cos(angle);
+    const oy = state.view.y + mirrorOffset * Math.sin(angle);
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const flip = state.view.mirrorH ? -1 : 1;
+    const corners = [[0,0],[w,0],[w,h],[0,h]].map(([sx,sy]) => {
+      const dx = sx - ox, dy = sy - oy;
+      const rx = (dx * cos + dy * sin) / scale;
+      const ry = (-dx * sin + dy * cos) / scale;
+      return { x: rx * flip, y: ry };
+    });
+    const xs = corners.map(p => p.x), ys = corners.map(p => p.y);
+    // 預留視野外緣，避免縮放／平移時新進入視野的筆畫尚未被快取。
+    // 縮小倍率時以畫布座標增加預留距離，並由畫布邊界限制最大範圍。
+    const pad = Math.max(8, 24 / scale);
+    return {
+      minX: Math.max(0, Math.min(...xs) - pad),
+      minY: Math.max(0, Math.min(...ys) - pad),
+      maxX: Math.min(CANVAS_W, Math.max(...xs) + pad),
+      maxY: Math.min(CANVAS_H, Math.max(...ys) + pad)
+    };
+  }
+
+  function getVectorLayerCache(layer, factor, rw, rh, view) {
+    let entry = vectorLayerCacheMap.get(layer);
+    if (entry) {
+      vectorLayerCacheMap.delete(layer);
+      vectorLayerCacheMap.set(layer, entry); // LRU：最近使用的圖層留在尾端
+    } else {
+      const canvas = document.createElement('canvas');
+      entry = { canvas, ctx: canvas.getContext('2d'), factor: 0, w: 0, h: 0, dirty: true, coverage: null };
+      vectorLayerCacheMap.set(layer, entry);
+    }
+    if (entry.w !== rw || entry.h !== rh || Math.abs(entry.factor - factor) > 0.0001) {
+      const oldPixels = entry.w * entry.h;
+      const newPixels = rw * rh;
+      while (vectorCachePixels - oldPixels + newPixels > VECTOR_CACHE_PIXEL_BUDGET && vectorLayerCacheMap.size > 1) {
+        const oldestLayer = vectorLayerCacheMap.keys().next().value;
+        if (oldestLayer === layer) break;
+        const oldEntry = vectorLayerCacheMap.get(oldestLayer);
+        vectorCachePixels -= oldEntry.w * oldEntry.h;
+        oldEntry.canvas.width = 1; oldEntry.canvas.height = 1;
+        vectorLayerCacheMap.delete(oldestLayer);
+      }
+      vectorCachePixels = Math.max(0, vectorCachePixels - oldPixels) + newPixels;
+      entry.canvas.width = rw;
+      entry.canvas.height = rh;
+      entry.w = rw;
+      entry.h = rh;
+      entry.factor = factor;
+      entry.dirty = true;
+      entry.coverage = null;
+    }
+    const covered = entry.coverage &&
+      view.minX >= entry.coverage.minX && view.minY >= entry.coverage.minY &&
+      view.maxX <= entry.coverage.maxX && view.maxY <= entry.coverage.maxY;
+    if (entry.dirty || !covered) {
+      const c = entry.ctx;
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.clearRect(0, 0, rw, rh);
+      c.setTransform(factor, 0, 0, factor, 0, 0);
+      c.save();
+      // 只將與目前 viewport 相交的筆畫繪入快取；平移到快取涵蓋範圍外時才重建。
+      for (const stroke of layer.strokes || []) {
+        const bounds = strokeAabb(stroke);
+        if (bounds && (bounds.maxX < view.minX || bounds.minX > view.maxX || bounds.maxY < view.minY || bounds.minY > view.maxY)) continue;
+        c.globalCompositeOperation = stroke.alphaClip ? 'source-atop' : 'source-over';
+        drawVectorStroke(c, stroke, false);
+      }
+      c.restore();
+      entry.coverage = { minX: view.minX, minY: view.minY, maxX: view.maxX, maxY: view.maxY };
+      entry.dirty = false;
+    }
+    return entry;
+  }
+
+  // 以目前倍率顯示向量圖層。未變動圖層直接使用 layer cache；
+  // 顯示合成只清除／繪製 viewport 範圍，畫布外及目前不可見部分不參與合成。
   function renderVectorDisplay() {
     if (!vectorRenderCanvas || !vectorRenderCtx) return;
     vectorRenderCanvas.style.opacity = '1';
@@ -2356,9 +2444,9 @@
     const maxDimension = 8192;
     const pixelCap = Math.sqrt(maxPixels / Math.max(1, CANVAS_W * CANVAS_H));
     const dimensionCap = Math.min(maxDimension / CANVAS_W, maxDimension / CANVAS_H);
-    // desired值目前最大放8倍
     const factor = Math.max(1, Math.min(desired, 8, pixelCap, dimensionCap));
     vectorRenderScale = factor;
+    lastRenderedScaleFactor = factor;
 
     const rw = Math.max(1, Math.round(CANVAS_W * factor));
     const rh = Math.max(1, Math.round(CANVAS_H * factor));
@@ -2366,59 +2454,69 @@
       vectorRenderCanvas.width = rw;
       vectorRenderCanvas.height = rh;
     }
-    if (vectorLayerCanvas.width !== rw || vectorLayerCanvas.height !== rh) {
-      vectorLayerCanvas.width = rw;
-      vectorLayerCanvas.height = rh;
-    }
+
+    const view = getCanvasViewportBounds();
+    if (view.maxX <= view.minX || view.maxY <= view.minY) return;
+    const sx = Math.max(0, Math.floor(view.minX * factor));
+    const sy = Math.max(0, Math.floor(view.minY * factor));
+    const ex = Math.min(rw, Math.ceil(view.maxX * factor));
+    const ey = Math.min(rh, Math.ceil(view.maxY * factor));
 
     vectorRenderCtx.setTransform(1, 0, 0, 1, 0, 0);
-    vectorRenderCtx.clearRect(0, 0, rw, rh);
+    vectorRenderCtx.clearRect(sx, sy, ex - sx, ey - sy);
+    vectorRenderCtx.save();
     vectorRenderCtx.setTransform(factor, 0, 0, factor, 0, 0);
-    vectorLayerCtx.setTransform(factor, 0, 0, factor, 0, 0);
+    vectorRenderCtx.beginPath();
+    vectorRenderCtx.rect(view.minX, view.minY, view.maxX - view.minX, view.maxY - view.minY);
+    vectorRenderCtx.clip();
 
     const paintLayer = (layer, groupOpacity = 1) => {
       if (!layer.visible || !layer.strokes || layer.strokes.length === 0) return;
       const opacity = Math.max(0, Math.min(1, layer.opacity * groupOpacity));
       if (opacity <= 0.001) return;
-
-      // 每個圖層先獨立合成，保留 alphaClip 與圖層透明度的原有語意。
-      vectorLayerCtx.setTransform(1, 0, 0, 1, 0, 0);
-      vectorLayerCtx.clearRect(0, 0, rw, rh);
-      vectorLayerCtx.setTransform(factor, 0, 0, factor, 0, 0);
-      vectorLayerCtx.save();
-      for (const stroke of layer.strokes) {
-        vectorLayerCtx.globalCompositeOperation = stroke.alphaClip ? 'source-atop' : 'source-over';
-        drawVectorStroke(vectorLayerCtx, stroke, state.selectedStrokeIds.has(stroke.id));
+      const hasSelection = state.selectedStrokeIds.size > 0 && layer.strokes.some(st => state.selectedStrokeIds.has(st.id));
+      if (hasSelection || state.warpDirty) {
+        if (vectorLayerCanvas.width !== rw || vectorLayerCanvas.height !== rh) {
+          vectorLayerCanvas.width = rw;
+          vectorLayerCanvas.height = rh;
+        }
+        vectorLayerCtx.setTransform(1, 0, 0, 1, 0, 0);
+        vectorLayerCtx.clearRect(0, 0, rw, rh);
+        vectorLayerCtx.setTransform(factor, 0, 0, factor, 0, 0);
+        vectorLayerCtx.save();
+        for (const stroke of layer.strokes) {
+          vectorLayerCtx.globalCompositeOperation = stroke.alphaClip ? 'source-atop' : 'source-over';
+          drawVectorStroke(vectorLayerCtx, stroke, state.selectedStrokeIds.has(stroke.id));
+        }
+        vectorLayerCtx.restore();
+        vectorRenderCtx.save();
+        vectorRenderCtx.globalAlpha = opacity;
+        vectorRenderCtx.drawImage(vectorLayerCanvas, 0, 0, rw, rh, 0, 0, CANVAS_W, CANVAS_H);
+        vectorRenderCtx.restore();
+        return;
       }
-      vectorLayerCtx.restore();
-
+      const cached = getVectorLayerCache(layer, factor, rw, rh, view);
       vectorRenderCtx.save();
       vectorRenderCtx.globalAlpha = opacity;
-      vectorRenderCtx.drawImage(vectorLayerCanvas, 0, 0, rw, rh, 0, 0, CANVAS_W, CANVAS_H);
+      vectorRenderCtx.drawImage(cached.canvas, 0, 0, rw, rh, 0, 0, CANVAS_W, CANVAS_H);
       vectorRenderCtx.restore();
     };
 
-    // nodes 以最上層優先儲存，渲染時由底層往上。
     for (let ni = state.nodes.length - 1; ni >= 0; ni--) {
       const node = state.nodes[ni];
       if (!node.visible) continue;
-      if (node.type === 'layer') {
-        paintLayer(node, 1);
-      } else if (node.type === 'group') {
-        for (let ci = node.children.length - 1; ci >= 0; ci--) {
-          paintLayer(node.children[ci], node.opacity);
-        }
+      if (node.type === 'layer') paintLayer(node, 1);
+      else if (node.type === 'group') {
+        for (let ci = node.children.length - 1; ci >= 0; ci--) paintLayer(node.children[ci], node.opacity);
       }
     }
-
     if (state.currentStroke) {
       vectorRenderCtx.save();
       vectorRenderCtx.globalAlpha = 1;
-      for (const variant of getSymmetryVariants(state.currentStroke, false)) {
-        drawVectorStroke(vectorRenderCtx, variant, false);
-      }
+      for (const variant of getSymmetryVariants(state.currentStroke, false)) drawVectorStroke(vectorRenderCtx, variant, false);
       vectorRenderCtx.restore();
     }
+    vectorRenderCtx.restore();
   }
 
   function renderAll() {
@@ -5036,7 +5134,32 @@
     bar.style.display = 'flex';
   }
 
-  function updateStageTransform() {
+  let highResRefineTimer = null;
+  let lastRenderedScaleFactor = -1;
+
+  function computeDesiredVectorFactor() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const desired = Math.max(1, state.view.scale * dpr);
+    const maxPixels = 12000000;
+    const maxDimension = 8192;
+    const pixelCap = Math.sqrt(maxPixels / Math.max(1, CANVAS_W * CANVAS_H));
+    const dimensionCap = Math.min(maxDimension / CANVAS_W, maxDimension / CANVAS_H);
+    return Math.max(1, Math.min(desired, 8, pixelCap, dimensionCap));
+  }
+
+  function scheduleHighResVectorRefine(delay = 90) {
+    clearTimeout(highResRefineTimer);
+    highResRefineTimer = setTimeout(() => {
+      highResRefineTimer = null;
+      const targetFactor = computeDesiredVectorFactor();
+      if (Math.abs(targetFactor - lastRenderedScaleFactor) > 0.02 || vectorRenderCanvas.width === 0) {
+        renderVectorDisplay();
+      }
+    }, delay);
+  }
+
+  function updateStageTransform(options = {}) {
+    const { immediateHighRes = false } = options;
     const angle = state.view.angle;
     const mirrorOffset = state.view.mirrorH ? CANVAS_W * state.view.scale : 0;
     const offsetX = mirrorOffset * Math.cos(angle);
@@ -5045,7 +5168,23 @@
     stage.style.transform = `translate(${state.view.x + offsetX}px, ${state.view.y + offsetY}px) rotate(${angle}rad) scale(${state.view.scale * flipX}, ${state.view.scale})`;
     document.getElementById('zoomBadge').textContent = `${Math.round(state.view.scale * 100)}%`;
     renderOverlay();
-    renderVectorDisplay();
+
+    const targetFactor = computeDesiredVectorFactor();
+    const zoomingOut = targetFactor < lastRenderedScaleFactor - 0.05;
+    const scaleJump = Math.abs(targetFactor - lastRenderedScaleFactor) > 0.18;
+    const isActiveGesture = state.isPinching || state.isPanning;
+
+    // 縮小時視野會快速擴大，立即更新可見範圍，避免邊緣出現未繪製區域。
+    // 放大／平移手勢期間則延後高解析度重繪，減少連續重建快取造成的卡頓。
+    if (immediateHighRes || zoomingOut || (!isActiveGesture && scaleJump)) {
+      clearTimeout(highResRefineTimer);
+      highResRefineTimer = null;
+      renderVectorDisplay();
+    } else if (isActiveGesture) {
+      scheduleHighResVectorRefine(zoomingOut ? 40 : 120);
+    } else {
+      scheduleHighResVectorRefine(60);
+    }
   }
 
   function resetView() {
@@ -5325,10 +5464,12 @@
     if (!isInsideCanvasPoint(pt)) return;
     state.cursorPos = pt;
 
-    if (!penSideHit && state.tool === 'brush') {
+    // 長按吸色只保留給手指操作；觸控筆繪畫時不啟動，
+    // 避免筆尖短暫停留或慢速起筆被誤判成吸色。
+    if (e.pointerType === 'touch' && !penSideHit && state.tool === 'brush') {
       longPressOrigin = { x: e.clientX, y: e.clientY, pt };
       longPressTimer = setTimeout(() => {
-        if (state.pointers.size === 1 && !state.isPinching && longPressOrigin) {
+        if (e.pointerType === 'touch' && state.pointers.size === 1 && !state.isPinching && longPressOrigin) {
           longPressTriggered = true;
           if (state.currentStroke) {
             state.currentStroke = null;
@@ -5373,7 +5514,7 @@
 
     if (longPressOrigin) {
       const moved = Math.hypot(e.clientX - longPressOrigin.x, e.clientY - longPressOrigin.y);
-      if (moved > 8) clearLongPressTimer();
+      if (moved > 3) clearLongPressTimer();
     }
 
     if (e.pointerType === 'touch' && state.penOnly) {
@@ -5628,6 +5769,7 @@
         }
         state.isPinching = false;
         state.maxPinchFingers = 0;
+        updateStageTransform({ immediateHighRes: true });
       }
       return;
     }
@@ -5660,7 +5802,10 @@
       state.isPinching = false;
       state.maxPinchFingers = 0;
     }
-    if (state.isPanning) state.isPanning = false;
+    if (state.isPanning) {
+      state.isPanning = false;
+      updateStageTransform({ immediateHighRes: true });
+    }
 
     if (longPressTriggered) {
       longPressTriggered = false;
