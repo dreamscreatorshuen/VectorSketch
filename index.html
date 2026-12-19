@@ -1251,6 +1251,7 @@
   <div class="layer-actions">
     <button class="mini-btn accent" id="btnRecolorTarget" title="將目前圖層／群組或選區全部換成目前調色盤顏色">圖層變色</button>
     <button class="mini-btn" id="btnMergeGroup">合併群組</button>
+    <button class="mini-btn" id="btnMergeDown" title="將目前圖層與下方相鄰圖層合併">往下合併</button>
   </div>
   <div class="layer-actions">
     <button class="mini-btn" data-bg="white">白紙</button>
@@ -7233,6 +7234,57 @@
     updateLayerUI();
   });
 
+
+  document.getElementById('btnMergeDown').addEventListener('click', () => {
+    const sel = state.selectedTarget;
+    if (sel?.kind !== 'layer') {
+      showToast('請先選取要合併的圖層');
+      return;
+    }
+
+    const { layer, group } = findLayerById(sel.layerId);
+    if (!layer) {
+      showToast('找不到目前選取的圖層');
+      return;
+    }
+
+    // 圖層列表由上至下排列；索引 + 1 即為緊接在下方的圖層。
+    const siblings = group ? group.children : state.nodes;
+    const index = siblings.findIndex(node => node.id === layer.id);
+    const below = siblings[index + 1];
+
+    if (!below || below.type !== 'layer') {
+      showToast('下方沒有可合併的同層級圖層');
+      return;
+    }
+    if (!layer.visible || !below.visible) {
+      showToast('請先顯示這兩個圖層，再進行合併');
+      return;
+    }
+    if (layer.locked || below.locked || group?.locked) {
+      showToast('圖層或所屬群組已鎖定，無法合併');
+      return;
+    }
+
+    // 合併後以原下方圖層為基底：先放下層筆畫，再放上層筆畫，
+    // 並將各自圖層透明度烘焙進筆畫，避免透明度不同時結果改變。
+    const merged = createLayerNode(`${below.name} + ${layer.name}`);
+    merged.opacity = 1;
+    merged.visible = true;
+    merged.strokes = [
+      ...below.strokes.map(s => ({ ...s, id: nextId('stroke'), opacity: (s.opacity ?? 1) * below.opacity })),
+      ...layer.strokes.map(s => ({ ...s, id: nextId('stroke'), opacity: (s.opacity ?? 1) * layer.opacity }))
+    ];
+
+    siblings.splice(index, 2, merged);
+    state.selectedTarget = { kind: 'layer', layerId: merged.id };
+    pushHistory();
+    renderAll();
+    updateLayerUI();
+    updateTargetBadges();
+    showToast('已將目前圖層與下方圖層合併');
+  });
+
   document.getElementById('btnMergeGroup').addEventListener('click', () => {
     const sel = state.selectedTarget;
     let grp = null;
@@ -7243,7 +7295,10 @@
     const merged = createLayerNode(`${grp.name} (合併)`);
     merged.opacity = grp.opacity;
     merged.visible = grp.visible;
-    for (const c of grp.children) {
+    // 圖層陣列以「最上層在前」排列；繪製時由尾端往前端，
+    // 因此合併時也必須由最底層往最上層收集筆畫，才能維持原本遮蓋順序。
+    for (let ci = grp.children.length - 1; ci >= 0; ci--) {
+      const c = grp.children[ci];
       if (!c.visible) continue;
       for (const s of c.strokes) {
         merged.strokes.push({ ...s, id: nextId('stroke'), opacity: s.opacity * c.opacity });
