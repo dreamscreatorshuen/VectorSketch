@@ -385,6 +385,48 @@
   }
   .popover-panel.open { display: flex; }
 
+  /* 圖層面板：固定操作區，圖層清單獨立捲動，底部可拖曳調整高度。 */
+  #layerPanel {
+    height: 72vh;
+    min-height: 260px;
+    max-height: calc(100vh - 86px);
+    overflow: hidden;
+  }
+  #layerPanel .panel-header,
+  #layerPanel > .inline-slider,
+  #layerPanel > .layer-actions {
+    flex-shrink: 0;
+  }
+  #layerPanel .layer-list {
+    flex: 1 1 auto;
+    min-height: 90px;
+    max-height: none;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    touch-action: pan-y;
+  }
+  #layerPanel .panel-resize-handle {
+    flex: 0 0 14px;
+    height: 14px;
+    margin: 0 -4px -7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    cursor: ns-resize;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #layerPanel .panel-resize-handle::after {
+    content: '';
+    width: 42px;
+    height: 4px;
+    border-radius: 4px;
+    background: currentColor;
+    opacity: .55;
+  }
+
   .panel-header {
     display: flex;
     align-items: center;
@@ -1220,6 +1262,7 @@
     <button class="mini-btn accent" id="btnLoadRef">匯入圖片／參考圖（新圖層）</button>
     <input type="file" id="refFileInput" accept="image/*" style="display:none;" />
   </div>
+  <div class="panel-resize-handle" id="layerPanelResizeHandle" role="separator" aria-label="拖曳調整圖層面板高度" title="拖曳調整面板高度"></div>
 
 </div>
 
@@ -8265,6 +8308,50 @@
   updateColorUI();
   updateSymmetryUI();
   restoreAutoSaveOnBoot().finally(() => { renderProjectGallery(); });
+})();
+</script>
+
+<script>
+(() => {
+  const panel = document.getElementById('layerPanel');
+  const handle = document.getElementById('layerPanelResizeHandle');
+  if (!panel || !handle) return;
+  const storageKey = 'vectorsketch_layer_panel_height_v1';
+  const minHeight = 260;
+  const maxHeight = () => Math.max(minHeight, window.innerHeight - 86);
+  try {
+    const saved = Number(localStorage.getItem(storageKey));
+    if (Number.isFinite(saved) && saved >= minHeight) {
+      panel.style.height = Math.min(saved, maxHeight()) + 'px';
+    }
+  } catch (_) {}
+
+  let startY = 0;
+  let startHeight = 0;
+  let activePointer = null;
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    event.preventDefault();
+    startY = event.clientY;
+    startHeight = panel.getBoundingClientRect().height;
+    activePointer = event.pointerId;
+    handle.setPointerCapture?.(activePointer);
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (activePointer === null || event.pointerId !== activePointer) return;
+    const next = Math.max(minHeight, Math.min(maxHeight(), startHeight + event.clientY - startY));
+    panel.style.height = next + 'px';
+  });
+  const finishResize = (event) => {
+    if (activePointer === null || (event.pointerId !== undefined && event.pointerId !== activePointer)) return;
+    activePointer = null;
+    try { localStorage.setItem(storageKey, String(Math.round(panel.getBoundingClientRect().height))); } catch (_) {}
+  };
+  handle.addEventListener('pointerup', finishResize);
+  handle.addEventListener('pointercancel', finishResize);
+  window.addEventListener('resize', () => {
+    if (panel.style.height) panel.style.height = Math.min(parseFloat(panel.style.height) || maxHeight(), maxHeight()) + 'px';
+  });
 })();
 </script>
 </body>
